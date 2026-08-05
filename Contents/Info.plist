@@ -14,9 +14,10 @@
     <string>1.0</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Screenshotter captures the display for development and debugging.</string>
+    <!-- LSUIElement keeps the daemon out of the Dock. LSBackgroundOnly is deliberately
+         NOT set: it declares the process has no window-server connection, which is the
+         opposite of what a screen-capture daemon needs. -->
     <key>LSUIElement</key>
-    <true/>
-    <key>LSBackgroundOnly</key>
     <true/>
 </dict>
 </plist>

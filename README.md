@@ -7,13 +7,14 @@ When Claude builds UI it can only read code — it can't see whether the result 
 ```bash
 screenshotter                                      # full screen, auto-named, prints path
 screenshotter -o /tmp/shot.png                     # explicit output path
+screenshotter --list                               # list capturable windows
 screenshotter --window "swee.net"                  # capture just that window
 screenshotter --window "Chrome" --width 1200       # window, downsampled to 1200px wide
 screenshotter --display 1                          # specific display (0-based)
 screenshotter --scale 0.5                          # half resolution
 
 # capture path into a variable
-PATH=$(screenshotter --window "My App")
+SHOT=$(screenshotter --window "My App")
 ```
 
 ---
@@ -26,9 +27,13 @@ macOS requires explicit Screen Recording permission (TCC — Transparency, Conse
 
 **Solution: a stable helper with its own identity.**
 
-`screenshotter` is a separate compiled binary that never auto-updates. More importantly, it's packaged as a macOS `.app` bundle (`Screenshotter.app`) with a `CFBundleIdentifier` (`io.sweeney.screenshotter`) in its `Info.plist`. TCC tracks permission by bundle ID, not binary hash — so the permission survives rebuilds as long as the bundle ID stays the same. Grant it once; it stays granted.
+`screenshotter` is a separate compiled binary that never auto-updates. It's packaged as a macOS `.app` bundle (`Screenshotter.app`) with a `CFBundleIdentifier` (`io.sweeney.screenshotter`) in its `Info.plist`, so it has a stable identity of its own and is unaffected by `claude` updates.
 
 The `Info.plist` also needs `NSScreenCaptureUsageDescription`. Without it, ScreenCaptureKit refuses to prompt for permission at all on newer macOS.
+
+**The signing identity is what makes the grant stick.** TCC records the grant against a code signing requirement, not the bundle ID. With ad-hoc signing (`codesign -s -`) there is no stable identity to record, so TCC falls back to pinning the code directory hash — and every rebuild changes that hash, silently reverting the permission to denied. ScreenCaptureKit then reports the unhelpful `The user declined TCCs for application, window, display capture`.
+
+Signing with a **self-signed code signing certificate** fixes this: TCC records `identifier "io.sweeney.screenshotter" and certificate leaf = H"…"`, which is unchanged by rebuilds. Run `make cert` for the one-time setup; the Makefile picks the identity up automatically and falls back to ad-hoc (with a warning) if it isn't there.
 
 ### Problem 2: SSH sessions can't touch the window server
 
@@ -86,6 +91,36 @@ rm -f $(BINDIR)/screenshotter
 printf '#!/bin/sh\nexec "%s" "$$@"\n' "$(AGENT_BIN)" > $(BINDIR)/screenshotter
 ```
 
+### Problem 5: the daemon has no window-server connection
+
+`--window` used to abort the daemon outright:
+
+```
+Assertion failed: (did_initialize), function CGS_REQUIRE_INIT, file CGInitialization.c
+```
+
+`SCContentFilter(desktopIndependentWindow:)` calls into SkyLight (`SLSGetDisplaysWithRect`), which asserts that the process has already connected to the window server. launchd execs the binary directly rather than going through LaunchServices, so nothing sets that connection up — and `Info.plist` declared `LSBackgroundOnly`, which explicitly says *this process does not talk to the window server*.
+
+The display path only worked by accident: it calls `CGMainDisplayID()` first, which initialises the connection as a side effect. So a fresh daemon captured the screen fine, but the first `--window` call SIGABRT'd — and because the crash killed the process before it could reply, the client just saw `invalid response from daemon`. `KeepAlive` then restarted it, so the failure looked intermittent.
+
+Fix: drop `LSBackgroundOnly`, and initialise the connection explicitly at daemon start.
+
+```swift
+_ = CGMainDisplayID()
+```
+
+### Problem 6: window captures came back full-screen sized
+
+`SCStreamConfiguration()` defaults to 1920×1080. The window path never set `width`/`height`, so a window was letterboxed into a full-screen-sized canvas instead of cropped to itself. The config now takes its size from the window frame multiplied by the backing scale of the display the window is on, with `scalesToFit = false`.
+
+Window *selection* was also `first(where:)` over an unordered list, which for apps with many surfaces (Finder, browsers) often picked an off-screen or zero-size helper window. Capturing one of those fails with `Failed to start stream due to audio/video capture failure`. Matches are now filtered to plausible windows and ranked: exact app-name match first, then partial app, then title, preferring on-screen normal-layer windows and larger ones.
+
+### Problem 7: enumerate-then-capture is a race
+
+Listing windows and capturing one are two separate round trips to `screencaptured`. A window can be closed, minimised or moved in between, so the capture fails on a handle that was valid moments earlier. A failed capture is retried once, which re-enumerates and so picks up the current state.
+
+The retry is deliberately narrow — only ScreenCaptureKit's own errors, never a denied permission (which fails identically on retry, just slower) and never a no-match (raised in this tool's own error domain). A blanket retry would have masked the crash and mis-selection bugs above rather than exposing them.
+
 ---
 
 ## Usage
@@ -93,21 +128,37 @@ printf '#!/bin/sh\nexec "%s" "$$@"\n' "$(AGENT_BIN)" > $(BINDIR)/screenshotter
 ```bash
 screenshotter                              # capture main display, auto-named file
 screenshotter -o PATH                      # write to a specific path
+screenshotter --dir PATH                   # directory for auto-named files
+screenshotter --list                       # list on-screen windows
+screenshotter --list --all                 # also list background windows
 screenshotter --window NAME                # capture a specific window
 screenshotter --display N                  # capture display N (0-based)
 screenshotter --width N                    # resize output to N pixels wide
 screenshotter --scale N                    # resize by factor (e.g. 0.5)
 ```
 
-The command always writes to a file and prints the path to stdout, so you can capture it:
+The command always writes to a file and prints the path to stdout, so the path is right there in the output — no command substitution needed.
 
-```bash
-PATH=$(screenshotter --window "swee.net" --width 1200)
-```
+`--list` prints on-screen windows as `app  WxH  title`. Use it to find the name to pass to `--window`; you don't need to trigger a failed match to discover what's available. `--all` adds background windows, which is mostly untitled helper surfaces — useful when the window you want isn't frontmost, noisy otherwise.
 
-`--window` matches against both window title and app name as a case-insensitive substring. If no window matches, the error lists all available windows to help you find the right name.
+`--dir` sets where auto-named shots go, overriding `SCREENSHOTTER_DIR`. It exists so output can be redirected **within a single `screenshotter` invocation**: prefixing a command with `env VAR=... screenshotter` changes the first word of the command, which defeats tool allowlists matching on `screenshotter`. `--dir` keeps the invocation matching.
+
+`--window` matches against both window title and app name as a case-insensitive substring. When several windows match, the most likely one wins: an exact app-name match beats a partial one, which beats a title match, and on-screen normal windows beat background and helper windows. Windows smaller than 40px in either dimension are never selected.
 
 `--width` and `--scale` downsample the image before writing, which is useful for reducing the size passed to the model. `--width` takes precedence if both are given.
+
+### Environment
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SCREENSHOTTER_DIR` | `/tmp` | Directory for auto-named shots, so `-o` is optional without landing files in `/tmp`. Created if missing. `--dir` takes precedence. |
+| `SCREENSHOTTER_RETENTION_DAYS` | `7` | Auto-named shots older than this are deleted on daemon start and after each auto-named capture. `0` disables pruning. |
+
+Pruning only ever deletes files named `screenshotter_*.png`, so pointing `SCREENSHOTTER_DIR` at a directory containing other files is safe.
+
+Because the daemon is started by launchd it does not inherit your shell environment, so the client resolves `SCREENSHOTTER_DIR` itself and tells the daemon which directory to prune. Setting the variable in your shell profile is enough; you don't need to configure the LaunchAgent.
+
+Relative `-o` paths are resolved against your current directory by the client before being sent — the daemon's own working directory is `/`.
 
 ---
 
@@ -116,9 +167,36 @@ PATH=$(screenshotter --window "swee.net" --width 1200)
 Requires Xcode Command Line Tools (`xcode-select --install`).
 
 ```bash
+make cert           # one-time: set up a stable signing identity (prints GUI steps)
 make
 make install        # installs to ~/Applications, ~/.local/bin, ~/Library/LaunchAgents
 ```
+
+`make cert` is optional but strongly recommended — without it the build is ad-hoc signed and you have to re-grant Screen Recording after every rebuild.
+
+### Signing: build on the Mac, not over SSH
+
+Once a signing identity exists, **`make` must run in a terminal on the machine's own desktop.** The signing key's Access Control is left at its default, "Confirm before allowing access", so `codesign` has to raise a keychain prompt. An SSH session cannot display one, so signing fails with:
+
+```
+Screenshotter.app: errSecInternalComponent
+```
+
+The build then falls back to ad-hoc (loudly — it says so), and that fallback silently revokes the Screen Recording grant, because the signature changed. Check which session you're in:
+
+```bash
+launchctl managername     # Aqua = GUI session, Background = SSH
+```
+
+Everything else — captures, `--list`, restarting the daemon — works fine over SSH. Only signing needs the GUI.
+
+Click **Allow** at the prompt, once per build. Avoid **Always Allow**: it writes `codesign` into the key's ACL permanently, and because an ACL authorises the *calling binary* while any process can invoke `/usr/bin/codesign`, that is close to granting every process access to the key. That matters here specifically — the TCC grant is bound to this certificate, so anything able to sign with it, under this bundle ID, inherits Screen Recording permission.
+
+### If the certificate changes
+
+The grant is bound to the certificate's leaf hash, so deleting and recreating `Screenshotter Signing` invalidates it exactly like an ad-hoc rebuild does. Re-grant once after recreating; rebuilds after that are free again.
+
+A maintenance note on the Makefile: it deliberately looks the identity up with `security find-identity -p codesigning` and **not** `-v`. Unless a self-signed root has been explicitly trusted for code signing, it is reported `CSSMERR_TP_NOT_TRUSTED` and is missing from the "valid identities" list, even though it signs perfectly well. Filtering on `-v` made the build fall back to ad-hoc for no visible reason. Dropping `-v` means setup works whether or not the certificate is trusted.
 
 Then grant Screen Recording permission **once**:
 
@@ -137,12 +215,15 @@ tccutil reset ScreenCapture io.sweeney.screenshotter
 
 ### Rebuild and reinstall
 
+Run this in a terminal **on the Mac itself** — see [Signing](#signing-build-on-the-mac-not-over-ssh):
+
 ```bash
 make clean && make && make install
 # restart the daemon:
-launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/io.sweeney.screenshotter.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.sweeney.screenshotter.plist
+launchctl kickstart -k gui/$(id -u)/io.sweeney.screenshotter
 ```
+
+If you ran `make cert`, the Screen Recording grant carries over and there's nothing else to do. If the build was ad-hoc signed, the changed signature invalidates the grant (see [Problem 1](#problem-1-screen-recording-permission-on-macos)): in System Settings → Privacy & Security → Screen Recording, remove the existing `Screenshotter` entry, add `~/Applications/Screenshotter.app` again, and restart the daemon. `screenshotter` prints these steps itself when it hits the denied state.
 
 ---
 

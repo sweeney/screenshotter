@@ -7,7 +7,19 @@ PLIST_SRC    = Contents/LaunchAgent.plist.template
 PLIST_DST    = $(HOME)/Library/LaunchAgents/io.sweeney.screenshotter.plist
 AGENT_BIN    = $(APP_DIR)/$(BUNDLE)/Contents/MacOS/screenshotter
 
-.PHONY: all install uninstall clean
+# Screen Recording permission is pinned to the code signature. Ad-hoc signing (-)
+# has no stable identity, so TCC pins to the code hash and every rebuild revokes the
+# grant. Signing with a self-signed code-signing certificate instead pins to the
+# certificate, which survives rebuilds. `make cert` explains how to create one.
+CERT_NAME   ?= Screenshotter Signing
+# No -v: a self-signed root is reported CSSMERR_TP_NOT_TRUSTED and so is absent from
+# the "valid identities" list, but it signs perfectly well. Requiring -v here made
+# the build fall back to ad-hoc without saying so.
+SIGN_ID      = $(shell security find-identity -p codesigning 2>/dev/null \
+                 | grep -F '"$(CERT_NAME)"' | head -1 | awk '{print $$2}')
+CODESIGN_ID  = $(if $(SIGN_ID),$(SIGN_ID),-)
+
+.PHONY: all install uninstall clean cert
 
 all: $(BUNDLE_BIN)
 
@@ -17,7 +29,49 @@ $(BUNDLE_BIN): $(SRC) Contents/Info.plist
 	mkdir -p $(BUNDLE)/Contents/MacOS
 	cp Contents/Info.plist $(BUNDLE)/Contents/Info.plist
 	swiftc -O -o $(BUNDLE_BIN) $(SRC)
-	codesign -s - $(BUNDLE)
+	@if [ "$(CODESIGN_ID)" != "-" ] && codesign --force -s $(CODESIGN_ID) $(BUNDLE) 2>/dev/null; then \
+		echo "signed with '$(CERT_NAME)' — Screen Recording grant survives rebuilds"; \
+	else \
+		codesign --force -s - $(BUNDLE); \
+		echo ""; \
+		if [ "$(CODESIGN_ID)" != "-" ]; then \
+			echo "warning: '$(CERT_NAME)' could not sign (errSecInternalComponent);"; \
+			echo "         fell back to ad-hoc. See 'make cert'."; \
+		else \
+			echo "note: signed ad-hoc — run 'make cert' for a stable signing identity."; \
+		fi; \
+		echo "      Screen Recording must be re-granted after this build."; \
+	fi
+
+cert:
+	@if [ -n "$(SIGN_ID)" ]; then \
+		echo "Signing identity '$(CERT_NAME)' is present — builds already use it."; \
+	elif security find-certificate -c "$(CERT_NAME)" >/dev/null 2>&1; then \
+		printf '%s\n' \
+		"Certificate '$(CERT_NAME)' exists, but its private key is not reachable" \
+		"from this session — signing fails with errSecInternalComponent." \
+		"" \
+		"This is what happens over SSH: the login keychain can't prompt for access." \
+		"Run the build once from a terminal in the Mac's GUI session:" \
+		"" \
+		"  cd $(CURDIR) && make clean && make && make install" \
+		"" \
+		"Click 'Always Allow' when macOS asks about the signing key. Later builds" \
+		"over SSH will then work without prompting."; \
+	else \
+		printf '%s\n' \
+		"No '$(CERT_NAME)' identity found. Create one (one-time, GUI required):" \
+		"" \
+		"  1. Open Keychain Access" \
+		"  2. Menu: Keychain Access -> Certificate Assistant -> Create a Certificate..." \
+		"  3. Name:            $(CERT_NAME)" \
+		"     Identity Type:   Self Signed Root" \
+		"     Certificate Type: Code Signing" \
+		"  4. Create, then Done" \
+		"" \
+		"Then re-run 'make && make install' and grant Screen Recording once more." \
+		"Every rebuild after that keeps the grant."; \
+	fi
 
 install: $(BUNDLE_BIN)
 	# App bundle
